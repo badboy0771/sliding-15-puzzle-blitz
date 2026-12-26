@@ -1,7 +1,9 @@
 """Exact solver for the 4x4 sliding 15-puzzle: fewest single-tile slides.
 
-Method: A* search (bucket priority queue on f = g + h, deepest first on
-ties) with an additive pattern-database heuristic. The 15 tiles are split
+Method: A* search (bucket priority queue on f = g + h, and within one f
+the smallest h first, i.e. deepest node first; that tie break cuts the
+expansions on the public files by more than half) with an additive
+pattern-database heuristic. The 15 tiles are split
 into three disjoint groups of five in three different divisions; for each
 group a table (built beforehand by 0-1 BFS on the abstract space where
 moving a group tile costs 1 and moving any other tile costs 0, then
@@ -23,9 +25,15 @@ been expanded first.
 """
 
 import base64
+import gc
+import lzma
 import os
 import sys
-import zlib
+
+# The search allocates millions of short-lived tuples and lists and
+# creates no reference cycles, so the cyclic garbage collector only
+# adds pauses; reference counting still frees everything.
+gc.disable()
 
 # Three divisions of the tiles into three disjoint groups of five.
 BASE_PARTS = [
@@ -59,6 +67,22 @@ for _t in range(1, 16):
 # Transposed cell index.
 TCELL = [(c % 4) * 4 + c // 4 for c in range(16)]
 
+# Flat per-move deltas, indexed by blank * 16 + tile_cell: the change in
+# a tile's Manhattan distance when it slides into the blank, and the
+# change in its packed position code (plain and transposed readings).
+MD_DELTA = [[0] * 256 for _ in range(16)]
+for _t in range(16):
+    for _blank in range(16):
+        for _q in range(16):
+            MD_DELTA[_t][_blank * 16 + _q] = MD[_t][_blank] - MD[_t][_q]
+CODE_DELTA = [0] * 256
+TCODE_DELTA = [0] * 256
+for _blank in range(16):
+    for _q in range(16):
+        CODE_DELTA[_blank * 16 + _q] = _blank - _q
+        TCODE_DELTA[_blank * 16 + _q] = TCELL[_blank] - TCELL[_q]
+SHIFT = [4 * _c for _c in range(16)]
+
 
 def _ttile(t):
     """Tile whose home is the transpose of tile t's home."""
@@ -67,10 +91,10 @@ def _ttile(t):
 
 
 def _load_tables():
-    """Read table.txt: base64(zlib(9 residual tables of 1 MiB each))."""
+    """Read table.txt: base64(lzma(9 residual tables of 1 MiB each))."""
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "table.txt"), "rb") as fh:
-        raw = zlib.decompress(base64.b64decode(fh.read()))
+        raw = lzma.decompress(base64.b64decode(fh.read()))
     return [raw[i * 1048576:(i + 1) * 1048576] for i in range(9)]
 
 
@@ -115,30 +139,42 @@ def solve(board):
         manh0 += MD[t][pos[t]]
     if manh0 == 0:
         return 0
-    codes = [0] * len(GROUPS)
-    presid = [0] * NREAD
+    # comb holds the six reading residuals first, then the eighteen
+    # group position codes, so a child copies one flat list.
+    comb = [0] * (NREAD + len(GROUPS))
     for gidx, (p, table, entries, transp) in enumerate(GROUPS):
         code = 0
         for i, t in enumerate(entries):
             cell = TCELL[pos[t]] if transp else pos[t]
             code |= cell << (4 * i)
-        codes[gidx] = code
-        presid[p] += table[code]
+        comb[NREAD + gidx] = code
+        comb[p] += table[code]
     state0 = 0
     for cell, t in enumerate(board):
         state0 |= t << (4 * cell)
-    h0 = manh0 + max(presid)
-    buckets = [[] for _ in range(256)]
-    # Node: (g, state, blank, prev_blank, manh, h_pathmax, presid, codes)
-    buckets[h0].append((0, state0, pos[0], -1, manh0, h0, presid, codes))
+    h0 = manh0 + max(comb[:NREAD])
+    # Buckets indexed by f * W + h: lowest f first, deepest (smallest
+    # h) first within one f. h stays well under W for these boards.
+    width = 96
+    buckets = [[] for _ in range(256 * width)]
+    appends = [bucket.append for bucket in buckets]
+    # Node: (state, blank, prev_blank, manh, h_pathmax, comb); the
+    # bucket gives f, so g = f - h_pathmax needs no field of its own.
+    appends[h0 * width + h0]((state0, pos[0], -1, manh0, h0, comb))
     best = {state0: 0}
-    cur = h0
+    best_get = best.get
+    cur = h0 * width + h0
     tile_info = TILE_INFO
     while cur < len(buckets):
         stack = buckets[cur]
+        if not stack:
+            cur += 1
+            continue
+        f = cur // width
         while stack:
-            g, state, blank, prev, manh, hpm, presid, codes = stack.pop()
-            if best.get(state, 999) < g:
+            state, blank, prev, manh, hpm, comb = stack.pop()
+            g = f - hpm
+            if best_get(state, 999) < g:
                 continue
             if manh == 0:
                 return g
@@ -146,30 +182,54 @@ def solve(board):
             for q in ADJ[blank]:
                 if q == prev:
                     continue
-                t = (state >> (4 * q)) & 15
-                nstate = state ^ (t << (4 * blank)) ^ (t << (4 * q))
-                if best.get(nstate, 999) <= ng:
+                t = (state >> SHIFT[q]) & 15
+                nstate = state ^ (t << SHIFT[blank]) ^ (t << SHIFT[q])
+                if best_get(nstate, 999) <= ng:
                     continue
-                new_presid = list(presid)
-                new_codes = list(codes)
-                d = blank - q
-                td = TCELL[blank] - TCELL[q]
-                for p, gidx, shift, table, transp in tile_info[t]:
-                    code = codes[gidx]
-                    ncode = code + ((td if transp else d) << shift)
-                    new_codes[gidx] = ncode
-                    new_presid[p] += table[ncode] - table[code]
-                manh2 = manh + MD[t][blank] - MD[t][q]
-                h2 = manh2 + max(new_presid)
+                new_comb = list(comb)
+                idx = blank * 16 + q
+                d = CODE_DELTA[idx]
+                td = TCODE_DELTA[idx]
+                # One group per reading contains tile t; readings
+                # alternate plain, transposed, plain, transposed, ...
+                (p0, g0, s0, tab0, _), (p1, g1, s1, tab1, _), \
+                    (p2, g2, s2, tab2, _), (p3, g3, s3, tab3, _), \
+                    (p4, g4, s4, tab4, _), (p5, g5, s5, tab5, _) = \
+                    tile_info[t]
+                code = comb[6 + g0]
+                ncode = code + (d << s0)
+                new_comb[6 + g0] = ncode
+                new_comb[p0] += tab0[ncode] - tab0[code]
+                code = comb[6 + g1]
+                ncode = code + (td << s1)
+                new_comb[6 + g1] = ncode
+                new_comb[p1] += tab1[ncode] - tab1[code]
+                code = comb[6 + g2]
+                ncode = code + (d << s2)
+                new_comb[6 + g2] = ncode
+                new_comb[p2] += tab2[ncode] - tab2[code]
+                code = comb[6 + g3]
+                ncode = code + (td << s3)
+                new_comb[6 + g3] = ncode
+                new_comb[p3] += tab3[ncode] - tab3[code]
+                code = comb[6 + g4]
+                ncode = code + (d << s4)
+                new_comb[6 + g4] = ncode
+                new_comb[p4] += tab4[ncode] - tab4[code]
+                code = comb[6 + g5]
+                ncode = code + (td << s5)
+                new_comb[6 + g5] = ncode
+                new_comb[p5] += tab5[ncode] - tab5[code]
+                manh2 = manh + MD_DELTA[t][idx]
+                h2 = manh2 + max(new_comb[0], new_comb[1], new_comb[2],
+                                 new_comb[3], new_comb[4], new_comb[5])
                 if h2 < hpm - 1:
                     h2 = hpm - 1
                 best[nstate] = ng
-                f = ng + h2
-                while f >= len(buckets):
-                    buckets.append([])
-                buckets[f].append((ng, nstate, q, blank, manh2, h2,
-                                    new_presid, new_codes))
-        cur += 1
+                cidx = (ng + h2) * width + h2
+                appends[cidx]((nstate, q, blank, manh2, h2, new_comb))
+                if cidx < cur:
+                    cur = cidx
     return -1  # unreachable for a solvable board
 
 
